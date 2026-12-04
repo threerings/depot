@@ -617,6 +617,9 @@ public class PersistenceContext
 
         long preConnect = System.nanoTime();
         Connection conn = connop.get();
+        // lock the connection itself: the collecting proxy below is new on every call, so a lock
+        // on it would exclude no one
+        Object connLock = conn;
 
         // wrap the connection in a proxy that will collect all opened statements
         List<Statement> stmts = Lists.newArrayListWithCapacity(1);
@@ -626,8 +629,9 @@ public class PersistenceContext
         // conjunction with a StaticConnectionProvider; at some point we'll switch to standard JDBC
         // connection pooling which will block in getConnection() instead of returning a connection
         // that someone else may be using
-        synchronized (conn) {
+        synchronized (connLock) {
             long preInvoke = System.nanoTime();
+            boolean completed = false;
             try {
                 // invoke our database operation
                 T value;
@@ -642,6 +646,7 @@ public class PersistenceContext
                 }
                 // let our connop do auto-commit, if appropriate
                 connop.done(conn);
+                completed = true;
                 // note the time it took to invoke this operation
                 _stats.noteOp(isReadOnly, preConnect, preInvoke, System.nanoTime());
                 // have the operation update any appropriate runtime statistics as well
@@ -673,6 +678,11 @@ public class PersistenceContext
                 }
 
             } finally {
+                // an op that failed without discarding its connection (a duplicate key, or a
+                // runtime exception) must not leave its locks held on a connection that stays open
+                if (conn != null && !completed) {
+                    conn = connop.abandon(conn);
+                }
                 if (conn != null) {
                     connop.release(conn);
                 }
@@ -696,6 +706,9 @@ public class PersistenceContext
         Connection get ();
         void done (Connection conn) throws SQLException;
         boolean fail (Connection conn, SQLException sqe);
+        /** Backs out what an op left uncommitted when it failed without failing the connection.
+         * Returns the connection to release, or null if it had to be discarded instead. */
+        Connection abandon (Connection conn);
         void release (Connection conn);
     }
 
@@ -719,6 +732,21 @@ public class PersistenceContext
             _conprov.connectionFailed(_ident, readOnly, conn, sqe);
             return true;
         }
+        public Connection abandon (Connection conn) {
+            // with auto-commit off, the failed statement's locks last until the next commit on
+            // this connection, which on a quiet server can be hours away
+            try {
+                if (!conn.getAutoCommit()) {
+                    conn.rollback();
+                }
+                return conn;
+            } catch (SQLException sqe) {
+                log.warning("Failed to roll back a failed operation; discarding its connection",
+                            "ident", _ident, "error", sqe);
+                _conprov.connectionFailed(_ident, readOnly, conn, sqe);
+                return null;
+            }
+        }
         public void release (Connection conn) {
             _conprov.releaseConnection(_ident, readOnly, conn);
         }
@@ -738,6 +766,10 @@ public class PersistenceContext
         public boolean fail (Connection conn, SQLException sqe) {
             tx.connectionFailed(sqe);
             return false;
+        }
+        public Connection abandon (Connection conn) {
+            // the transaction's owner decides whether a failed op rolls the whole thing back
+            return conn;
         }
         public void release (Connection conn) {
             // nothing to do here, we release the conn when the whole tx is done
